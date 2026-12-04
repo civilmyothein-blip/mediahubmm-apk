@@ -1,0 +1,187 @@
+import * as ImagePicker from "expo-image-picker";
+import { useAudioPlayer } from "expo-audio";
+import { useVideoPlayer, VideoView } from "expo-video";
+import { useMemo, useState } from "react";
+import { ActivityIndicator, FlatList, Linking, PanResponder, Platform, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+
+import { ScreenContainer } from "@/components/screen-container";
+import { MEDIAHUB, PrimaryButton, ScreenHeader, SecondaryButton, StatusPill } from "@/components/mediahub/ui";
+import { generateVoiceover, renderDubbedVideo, translateDialogueSegments, transcribeSelectedMedia, type DialogueTranslation, type SpeechProvider, type SubtitleRenderOptions } from "@/lib/media";
+
+const VOICES: { label: string; provider: SpeechProvider; voice: string }[] = [
+  { label: "Edge Nilar · Free", provider: "edge", voice: "my-MM-NilarNeural" },
+  { label: "Edge Thiha · Free", provider: "edge", voice: "my-MM-ThihaNeural" },
+  { label: "Offline · Local engine", provider: "offline", voice: "my" },
+  { label: "Google · Optional", provider: "gemini", voice: "Kore" },
+];
+type WorkingLine = DialogueTranslation & { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null; state: "ready" | "translated" | "voiced" };
+
+function stamp(seconds?: number) {
+  const total = Math.max(0, Math.round(seconds ?? 0));
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function scriptText(lines: WorkingLine[], field: "original" | "myanmar") {
+  return lines.map((line) => `${stamp(line.start)} — ${stamp(line.end)}\n${line[field]}`).join("\n\n");
+}
+
+export default function DialogueDubbingScreen() {
+  const [video, setVideo] = useState<ImagePicker.ImagePickerAsset | null>(null);
+  const [lines, setLines] = useState<WorkingLine[]>([]);
+  const [voice, setVoice] = useState(VOICES[0]);
+  const [selectedAudio, setSelectedAudio] = useState<string>();
+  const [busy, setBusy] = useState<"idle" | "transcribe" | "translate" | "voice" | "render">("idle");
+  const [notice, setNotice] = useState("");
+  const [finalVideoUrl, setFinalVideoUrl] = useState<string>();
+  const [subtitleOptions, setSubtitleOptions] = useState<SubtitleRenderOptions>({ fontFamily: "Noto Sans Myanmar", fontSize: 18, positionY: 86, blurOriginalSubtitles: false, blurTop: 72, blurHeight: 28, blurStrength: 14 });
+
+  const voicedCount = lines.filter((line) => line.audioUrl || line.audioDataUrl || line.storageKey).length;
+  const progress = busy === "transcribe" ? 18 : busy === "translate" ? 42 : busy === "render" ? 86 : busy === "voice" ? Math.min(84, 50 + Math.round((voicedCount / Math.max(1, lines.length)) * 34)) : finalVideoUrl ? 100 : lines.length ? (voicedCount === lines.length ? 72 : lines.some((line) => line.state === "translated") ? 48 : 24) : 0;
+  const progressLabel = busy === "transcribe" ? "Dialogue scan" : busy === "translate" ? "Myanmar translation" : busy === "voice" ? "Myanmar voice generation" : busy === "render" ? "Movie render" : finalVideoUrl ? "Completed" : "Ready";
+
+  async function pickVideo() {
+    const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!permission.granted) { setNotice("Movie dialogue ဖတ်ရန် media permission လိုအပ်ပါတယ်။"); return; }
+    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ImagePicker.MediaTypeOptions.Videos, videoMaxDuration: 60 * 60, quality: 1 });
+    if (!result.canceled) { setVideo(result.assets[0]); setLines([]); setFinalVideoUrl(undefined); setNotice("Movie ရွေးပြီးပါပြီ။ Dialogue scan ကို စတင်နိုင်ပါတယ်။"); }
+  }
+
+  async function scanDialogue() {
+    if (!video) { setNotice("အရင်ဆုံး movie/video တစ်ခုရွေးပါ။"); return; }
+    setBusy("transcribe"); setNotice("");
+    try {
+      const result = await transcribeSelectedMedia(video);
+      const prepared = result.segments.filter((segment) => segment.text.trim()).map((segment, index) => ({ id: segment.id ?? index + 1, start: segment.start, end: segment.end, original: segment.text, myanmar: "ဘာသာပြန်ရန် စောင့်နေသည်...", state: "ready" as const }));
+      if (!prepared.length) throw new Error("ဒီ video ထဲမှာ စကားပြော dialogue မတွေ့ပါ။ အသံပါတဲ့ movie clip ကို ပြန်ရွေးပါ။");
+      setLines(prepared);
+      setNotice(`${prepared.length} dialogue lines တွေ့ပါပြီ။ Myanmar translate ကို ဆက်လုပ်ပါ။`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Dialogue scan မအောင်မြင်ပါ။"); }
+    finally { setBusy("idle"); }
+  }
+
+  async function translateAll() {
+    if (!lines.length) { setNotice("အရင်ဆုံး Dialogue scan လုပ်ပါ။"); return; }
+    setBusy("translate"); setNotice("");
+    try {
+      const translated = await translateDialogueSegments(lines.map(({ id, start, end, original }) => ({ id, start, end, text: original })));
+      setLines(translated.map((line) => ({ ...line, state: "translated" })));
+      setNotice("Myanmar dialogue ပြန်ပြီးပါပြီ။ စာကြောင်းတိုင်းကို ပြန်ပြင်နိုင်ပါတယ်။");
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Myanmar translation မအောင်မြင်ပါ။"); }
+    finally { setBusy("idle"); }
+  }
+
+  async function generateMissingVoiceTracks(sourceLines: WorkingLine[]) {
+    const untranslated = sourceLines.filter((line) => !line.myanmar?.trim() || line.myanmar.includes("စောင့်နေ"));
+    if (untranslated.length) throw new Error(`Myanmar translation မပြီးသေးသော dialogue line: ${untranslated.map((line) => `#${line.id}`).join(", ")}`);
+    const pending = sourceLines.filter((line) => !line.audioUrl && !line.audioDataUrl && !line.storageKey);
+    if (!pending.length) return sourceLines;
+    let generated = sourceLines;
+    let completed = sourceLines.length - pending.length;
+    setNotice(`Myanmar voice ဖန်တီးနေပါတယ်... ${completed}/${sourceLines.length}`);
+    // Keep concurrency limited to avoid Edge TTS throttling while avoiding
+    // the very slow one-line-at-a-time behavior.
+    for (let index = 0; index < pending.length; index += 2) {
+      const batch = pending.slice(index, index + 2);
+      await Promise.all(batch.map(async (line) => {
+        const result = await generateVoiceover(line.myanmar, "natural movie dialogue, emotionally appropriate and clear", voice.voice, voice.provider);
+        generated = generated.map((item) => item.id === line.id ? { ...item, audioUrl: result.audioUrl, audioDataUrl: result.audioDataUrl, storageKey: result.storageKey, state: "voiced" } : item);
+        setLines((current) => current.map((item) => item.id === line.id ? { ...item, audioUrl: result.audioUrl, audioDataUrl: result.audioDataUrl, storageKey: result.storageKey, state: "voiced" } : item));
+        completed += 1;
+        setNotice(`Myanmar voice ဖန်တီးနေပါတယ်... ${completed}/${sourceLines.length}`);
+      }));
+    }
+    return generated;
+  }
+
+  async function voiceAll() {
+    if (!lines.some((line) => line.myanmar && !line.myanmar.includes("စောင့်နေ"))) { setNotice("အရင်ဆုံး Myanmar translation ပြုလုပ်ပါ။"); return; }
+    setBusy("voice"); setNotice("Myanmar voice ဖန်တီးနေပါတယ်...");
+    try {
+      await generateMissingVoiceTracks(lines);
+      setNotice("Myanmar dialogue voice tracks အားလုံး အဆင်သင့်ဖြစ်ပါပြီ။");
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Dialogue voice generation မအောင်မြင်ပါ။"); }
+    finally { setBusy("idle"); }
+  }
+
+  function updateMyanmar(id: number, myanmar: string) { setLines((current) => current.map((line) => line.id === id ? { ...line, myanmar, state: "translated" } : line)); }
+  function play(url?: string) { if (url) setSelectedAudio(url); }
+  async function copyScript(label: string, field: "original" | "myanmar") {
+    if (Platform.OS !== "web" || typeof navigator === "undefined" || !navigator.clipboard) { setNotice("Script copy ကို Web Preview browser မှာသာ အသုံးပြုနိုင်ပါတယ်။"); return; }
+    try { await navigator.clipboard.writeText(scriptText(lines, field)); setNotice(`${label} copy ပြီးပါပြီ။ အခြား translator/editor ထဲ Paste လုပ်နိုင်ပါတယ်။`); }
+    catch { setNotice("Clipboard permission မရပါ။ Browser address bar ဘေးက permission ကို Allow လုပ်ပါ။"); }
+  }
+
+  async function renderFinalVideo() {
+    if (!video) { setNotice("အရင်ဆုံး movie ကိုရွေးပါ။"); return; }
+    setFinalVideoUrl(undefined);
+    try {
+      let renderLines = lines;
+      if (lines.some((line) => !line.audioUrl && !line.audioDataUrl && !line.storageKey) || lines.some((line) => !line.myanmar?.trim() || line.myanmar.includes("စောင့်နေ"))) {
+        setBusy("voice"); setNotice("မပြည့်သေးတဲ့ dialogue voice ကို အရင် generate လုပ်နေပါတယ်...");
+        renderLines = await generateMissingVoiceTracks(lines);
+      }
+      const ready = renderLines.filter((line) => line.audioUrl || line.audioDataUrl || line.storageKey);
+      if (!ready.length || ready.length !== renderLines.length) throw new Error("Dialogue audio track မပြည့်သေးပါ။ Voice generate ကို ပြန်စမ်းပါ။");
+      setBusy("render"); setNotice("Myanmar subtitle burn-in နဲ့ final MP4 render လုပ်နေပါတယ်...");
+      const result = await renderDubbedVideo(video, ready, subtitleOptions);
+      setFinalVideoUrl(result.videoUrl); setNotice("ပြီးပါပြီ။ Final Myanmar video ကို download လုပ်နိုင်ပါပြီ။");
+    }
+    catch (error) { setNotice(error instanceof Error ? error.message : "Final video render မအောင်မြင်ပါ။"); }
+    finally { setBusy("idle"); }
+  }
+
+  return (
+    <ScreenContainer edges={["top", "left", "right"]}>
+      <FlatList
+        data={["dialogue-dubbing"]}
+        keyExtractor={(item) => item}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.content}
+        renderItem={() => <View>
+        <ScreenHeader title="Dialogue Dubbing" subtitle="Movie dialogue ကို မြန်မာစကားပြော video အဖြစ် ပြောင်းပါ" right={<StatusPill label="STUDIO" tone="red" />} />
+        <View style={styles.hero}><Text style={styles.eyebrow}>MOVIE → MYANMAR DUB</Text><Text style={styles.heroTitle}>Recap မဟုတ်ပါ။ Dialogue ကိုပဲ ဘာသာပြန်ပြီး ပြန်ပြောမယ်။</Text><Text style={styles.heroCopy}>အသံဖိုင်ထဲက စကားပြော lines တွေကို timing နဲ့အတူ ဖတ်၊ ဘာသာပြန်၊ voice generate လုပ်ပါ။</Text></View>
+        <View style={styles.card}><Text style={styles.label}>01 / SOURCE MOVIE</Text><Pressable onPress={pickVideo} style={styles.source}><Text style={styles.sourceIcon}>+</Text><View style={{ flex: 1 }}><Text style={styles.sourceTitle}>{video?.fileName ?? "Movie/video ရွေးပါ"}</Text><Text style={styles.sourceMeta}>{video ? "Ready to scan dialogue" : "MP4, MOV · movie clip တစ်ခုရွေးပါ"}</Text></View><Text style={styles.browse}>BROWSE</Text></Pressable><SecondaryButton label={busy === "transcribe" ? "Scanning dialogue..." : "Scan movie dialogue"} icon="graphic-eq" onPress={scanDialogue} /><Text style={styles.help}>အရင်ဆုံး transcription လုပ်ပြီး timing ပါတဲ့ dialogue lines ထုတ်ပါမယ်။</Text></View>
+        <View style={styles.card}><View style={styles.row}><Text style={styles.label}>02 / TRANSLATE</Text><StatusPill label={`${lines.length} LINES`} tone={lines.length ? "cyan" : "muted"} /></View><PrimaryButton label={busy === "translate" ? "Translating Myanmar..." : "Translate to Myanmar"} icon="translate" onPress={translateAll} disabled={busy !== "idle"} /><Text style={styles.help}>AI translation ပြီးရင် dialogue တစ်ကြောင်းချင်းစီကို သင်ကိုယ်တိုင် ပြန်ပြင်နိုင်ပါတယ်။</Text></View>
+        {lines.length > 0 ? <View style={styles.card}><View style={styles.row}><Text style={styles.label}>DIALOGUE TIMELINE</Text><StatusPill label="EDITABLE" tone="cyan" /></View><View style={styles.copyRow}><SecondaryButton label="Copy source script" icon="content-copy" onPress={() => void copyScript("Source script", "original")} /><SecondaryButton label="Copy Myanmar script" icon="content-copy" onPress={() => void copyScript("Myanmar script", "myanmar")} /></View>{lines.map((line) => <View key={line.id} style={styles.line}><View style={styles.lineTop}><Text style={styles.time}>{stamp(line.start)} — {stamp(line.end)}</Text><StatusPill label={line.state.toUpperCase()} tone={line.state === "voiced" ? "cyan" : line.state === "translated" ? "amber" : "muted"} /></View><Text style={styles.original}>{line.original}</Text><TextInput value={line.myanmar} onChangeText={(value) => updateMyanmar(line.id, value)} multiline placeholder="Myanmar dialogue" placeholderTextColor={MEDIAHUB.muted} style={styles.translation} />{line.audioUrl || line.audioDataUrl ? <SecondaryButton label="Play this Myanmar line" icon="play-arrow" onPress={() => play(line.audioUrl ?? line.audioDataUrl)} /> : null}</View>)}</View> : null}
+        <View style={styles.card}><Text style={styles.label}>03 / MYANMAR VOICE TRACK</Text><View style={styles.voiceRow}>{VOICES.map((item) => <Pressable key={item.label} onPress={() => setVoice(item)} style={[styles.voice, voice.label === item.label && styles.voiceSelected]}><Text style={[styles.voiceText, voice.label === item.label && styles.voiceTextSelected]}>{item.label}</Text></Pressable>)}</View><PrimaryButton label={busy === "voice" ? "Generating dialogue voices..." : "Generate all Myanmar dialogue voices"} icon="record-voice-over" onPress={voiceAll} disabled={busy !== "idle" || !lines.length} /><Text style={styles.help}>Edge TTS သည် API key မလိုဘဲ အင်တာနက်ဖြင့် အခမဲ့သုံးနိုင်ပါတယ်။ Offline ကို local Myanmar voice model ရှိမှသာ သုံးပါ။ Google ကို ရွေးမှသာ optional fallback အဖြစ် အသုံးပြုပါမယ်။</Text></View>
+        <View style={styles.renderCard}><Text style={styles.label}>04 / MOVIE PREVIEW & SUBTITLE EDITOR</Text><Text style={styles.renderTitle}>Movie frame ပေါ်မှာ တိုက်ရိုက်ချိန်ပါ</Text><MovieSubtitlePreview videoUri={video?.uri} subtitle={lines[0]?.myanmar?.includes("စောင့်နေ") ? "မြန်မာစာတန်းထိုး preview" : (lines[0]?.myanmar || "မြန်မာစာတန်းထိုး preview")} options={subtitleOptions} onChange={setSubtitleOptions} /><Text style={styles.renderCopy}>Subtitle စာကို movie ပေါ်မှာ လက်နဲ့ဆွဲပြီး လိုချင်တဲ့နေရာထားပါ။ Size ခလုတ်တွေက preview နဲ့ final MP4 နှစ်ခုလုံးမှာ အသုံးချပါမယ်။</Text><Text style={styles.controlLabel}>Font</Text><View style={styles.choiceRow}>{(["Noto Sans Myanmar", "DejaVu Sans", "Liberation Sans"] as const).map((font) => <Pressable key={font} onPress={() => setSubtitleOptions((current) => ({ ...current, fontFamily: font }))} style={[styles.choice, subtitleOptions.fontFamily === font && styles.choiceSelected]}><Text style={styles.choiceText}>{font}</Text></Pressable>)}</View><Text style={styles.controlLabel}>Font size: {subtitleOptions.fontSize}px</Text><View style={styles.choiceRow}>{[12, 14, 16, 18, 22, 26, 30].map((size) => <Pressable key={size} onPress={() => setSubtitleOptions((current) => ({ ...current, fontSize: size }))} style={[styles.sizeChoice, subtitleOptions.fontSize === size && styles.choiceSelected]}><Text style={styles.choiceText}>{size}</Text></Pressable>)}</View><Pressable onPress={() => setSubtitleOptions((current) => ({ ...current, blurOriginalSubtitles: !current.blurOriginalSubtitles }))} style={[styles.blurToggle, subtitleOptions.blurOriginalSubtitles && styles.choiceSelected]}><Text style={styles.choiceText}>{subtitleOptions.blurOriginalSubtitles ? "✓ Original subtitle blur ON" : "Original subtitle blur OFF"}</Text></Pressable>{subtitleOptions.blurOriginalSubtitles ? <><Text style={styles.controlLabel}>Blur position: အပေါ် {subtitleOptions.blurTop}% မှ စမယ်</Text><View style={styles.choiceRow}>{[0, 20, 40, 60, 72].map((top) => <Pressable key={top} onPress={() => setSubtitleOptions((current) => ({ ...current, blurTop: Math.min(top, 100 - current.blurHeight) }))} style={[styles.sizeChoice, subtitleOptions.blurTop === top && styles.choiceSelected]}><Text style={styles.choiceText}>{top === 0 ? "အပေါ်" : top === 72 ? "အောက်" : `${top}%`}</Text></Pressable>)}</View><Text style={styles.controlLabel}>Blur area အမြင့်: {subtitleOptions.blurHeight}%</Text><View style={styles.choiceRow}>{[12, 20, 28, 38, 50].map((height) => <Pressable key={height} onPress={() => setSubtitleOptions((current) => ({ ...current, blurHeight: height, blurTop: Math.min(current.blurTop, 100 - height) }))} style={[styles.sizeChoice, subtitleOptions.blurHeight === height && styles.choiceSelected]}><Text style={styles.choiceText}>{height}%</Text></Pressable>)}</View><Text style={styles.controlLabel}>Blur strength: {subtitleOptions.blurStrength}</Text><View style={styles.choiceRow}>{[5, 10, 14, 22, 32].map((strength) => <Pressable key={strength} onPress={() => setSubtitleOptions((current) => ({ ...current, blurStrength: strength }))} style={[styles.sizeChoice, subtitleOptions.blurStrength === strength && styles.choiceSelected]}><Text style={styles.choiceText}>{strength}</Text></Pressable>)}</View></> : null}<Text style={styles.help}>Blur position နဲ့ area အမြင့်ကို မူရင်းစာတန်းရှိတဲ့နေရာအတိုင်း ချိန်နိုင်ပါတယ်။ Final MP4 render မှာ ဒီ setting ကို အသုံးချပါမယ်။</Text><Text style={styles.label}>05 / FINAL VIDEO</Text><Text style={styles.renderTitle}>Myanmar dubbed video render</Text><Text style={styles.renderCopy}>Original dialogue ကို လျှော့ပြီး Myanmar voice ကို timestamp အတိုင်းထည့်ကာ Myanmar subtitle ကို video ထဲမှာ burn-in လုပ်ပါမယ်။</Text><PrimaryButton label={busy === "render" ? "Rendering final MP4..." : "Create final Myanmar video"} icon="movie" onPress={renderFinalVideo} disabled={busy !== "idle" || !lines.length || !video} /><StatusPill label={finalVideoUrl ? "READY TO DOWNLOAD" : "RENDER WHEN VOICED"} tone={finalVideoUrl ? "cyan" : "amber"} />{finalVideoUrl ? <SecondaryButton label="Download final MP4" icon="download" onPress={() => void Linking.openURL(finalVideoUrl)} /> : null}</View>
+        {selectedAudio ? <AudioPreviewButton url={selectedAudio} /> : null}<View style={styles.progressCard}><View style={styles.row}><Text style={styles.progressLabel}>{progressLabel}</Text><Text style={styles.progressPercent}>{progress}%</Text></View><View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${progress}%` }]} /></View></View>{busy !== "idle" ? <ActivityIndicator color={MEDIAHUB.cyan} style={{ marginTop: 12 }} /> : null}{notice ? <Text style={styles.notice}>{notice}</Text> : null}
+        </View>}
+      />
+    </ScreenContainer>
+  );
+}
+
+function MovieSubtitlePreview({ videoUri, subtitle, options, onChange }: { videoUri?: string; subtitle: string; options: SubtitleRenderOptions; onChange: (options: SubtitleRenderOptions) => void }) {
+  const player = useVideoPlayer(videoUri ?? null, (currentPlayer) => { currentPlayer.loop = true; currentPlayer.muted = true; currentPlayer.play(); });
+  const panResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderMove: (_event, gestureState) => {
+      const y = ((options.positionY / 100) * 220 + gestureState.dy) / 220 * 100;
+      onChange({ ...options, positionY: Math.max(8, Math.min(92, y)) });
+    },
+    // Let the surrounding list take over when it needs to scroll.
+    // Rejecting this request triggers the RN warning:
+    // "ScrollView doesn't take rejection well - scrolls anyway".
+    onPanResponderTerminationRequest: () => true,
+  }), [onChange, options]);
+  return <View style={styles.moviePreview} {...panResponder.panHandlers}><VideoView player={player} style={styles.movieVideo} nativeControls={false} contentFit="contain" />{options.blurOriginalSubtitles ? <View style={[styles.blurBand, { top: `${options.blurTop}%`, height: `${options.blurHeight}%` }]} pointerEvents="none"><Text style={styles.blurLabel}>ORIGINAL SUBTITLE BLUR</Text></View> : null}<Text pointerEvents="none" style={[styles.draggableSubtitle, { top: `${options.positionY}%`, fontSize: options.fontSize, fontFamily: options.fontFamily === "Noto Sans Myanmar" ? undefined : options.fontFamily }]}>{subtitle}</Text>{!videoUri ? <View style={styles.previewEmpty} pointerEvents="none"><Text style={styles.previewEmptyText}>Movie ရွေးပြီးရင် ဒီနေရာမှာ video preview ပြပါမယ်</Text></View> : null}</View>;
+}
+
+function AudioPreviewButton({ url }: { url: string }) {
+  if (Platform.OS === "web") {
+    return <SecondaryButton label="Play selected Myanmar line" icon="play-arrow" onPress={() => { if (typeof Audio !== "undefined") void new Audio(url).play(); }} />;
+  }
+  return <NativeAudioPreviewButton url={url} />;
+}
+
+function NativeAudioPreviewButton({ url }: { url: string }) {
+  const player = useAudioPlayer(url);
+  return <SecondaryButton label="Play selected Myanmar line" icon="play-arrow" onPress={() => player.play()} />;
+}
+
+const styles = StyleSheet.create({
+  content: { paddingBottom: 40 }, hero: { marginHorizontal: 20, borderRadius: 22, backgroundColor: MEDIAHUB.redSoft, borderColor: "#69333B", borderWidth: 1, padding: 18 }, eyebrow: { color: "#FFB1B4", fontSize: 10, fontWeight: "800", letterSpacing: 1.1 }, heroTitle: { color: MEDIAHUB.text, fontSize: 21, lineHeight: 28, fontWeight: "800", marginTop: 14 }, heroCopy: { color: "#E2A9AD", fontSize: 13, lineHeight: 20, marginTop: 8 }, card: { marginHorizontal: 20, marginTop: 14, borderRadius: 22, backgroundColor: MEDIAHUB.surface, borderColor: MEDIAHUB.border, borderWidth: 1, padding: 18, gap: 12 }, label: { color: MEDIAHUB.red, fontSize: 10, fontWeight: "800", letterSpacing: 1.1 }, row: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, copyRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 }, source: { flexDirection: "row", alignItems: "center", gap: 11, padding: 12, borderRadius: 16, backgroundColor: MEDIAHUB.surfaceAlt, borderColor: MEDIAHUB.border, borderWidth: 1 }, sourceIcon: { color: MEDIAHUB.text, backgroundColor: MEDIAHUB.red, width: 40, height: 40, borderRadius: 12, textAlign: "center", textAlignVertical: "center", fontSize: 26 }, sourceTitle: { color: MEDIAHUB.text, fontWeight: "700", fontSize: 13 }, sourceMeta: { color: MEDIAHUB.muted, fontSize: 11, marginTop: 4 }, browse: { color: "#FFB1B4", fontSize: 10, fontWeight: "800" }, help: { color: MEDIAHUB.muted, fontSize: 12, lineHeight: 18 }, line: { borderTopColor: MEDIAHUB.border, borderTopWidth: 1, paddingTop: 13, gap: 8 }, lineTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" }, time: { color: MEDIAHUB.cyan, fontSize: 11, fontWeight: "700" }, original: { color: MEDIAHUB.muted, fontSize: 12, lineHeight: 18 }, translation: { minHeight: 56, color: MEDIAHUB.text, backgroundColor: MEDIAHUB.surfaceAlt, borderColor: "#42505A", borderWidth: 1, borderRadius: 12, padding: 11, fontSize: 14, lineHeight: 22, textAlignVertical: "top" }, voiceRow: { flexDirection: "row", gap: 8 }, voice: { flex: 1, borderRadius: 12, paddingVertical: 12, alignItems: "center", backgroundColor: MEDIAHUB.surfaceAlt, borderColor: MEDIAHUB.border, borderWidth: 1 }, voiceSelected: { backgroundColor: MEDIAHUB.cyanSoft, borderColor: MEDIAHUB.cyan }, voiceText: { color: MEDIAHUB.muted, fontWeight: "700", fontSize: 12 }, voiceTextSelected: { color: MEDIAHUB.cyan }, renderCard: { marginHorizontal: 20, marginTop: 14, borderRadius: 22, backgroundColor: "#2B241B", borderColor: "#6A4A27", borderWidth: 1, padding: 18, gap: 10 }, moviePreview: { height: 220, borderRadius: 14, overflow: "hidden", backgroundColor: "#111820", position: "relative" }, movieVideo: { width: "100%", height: "100%" }, draggableSubtitle: { position: "absolute", left: 12, right: 12, color: "#FFFFFF", textAlign: "center", textShadowColor: "#000000", textShadowRadius: 3, fontWeight: "700" }, blurBand: { position: "absolute", left: 0, right: 0, height: "28%", backgroundColor: "rgba(20,24,30,0.72)", justifyContent: "center", alignItems: "center" }, blurLabel: { color: "#D6B98D", fontSize: 10, fontWeight: "800" }, previewEmpty: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", padding: 20 }, previewEmptyText: { color: MEDIAHUB.muted, textAlign: "center", fontSize: 12 }, blurToggle: { borderRadius: 10, paddingVertical: 11, paddingHorizontal: 12, backgroundColor: MEDIAHUB.surfaceAlt, borderColor: MEDIAHUB.border, borderWidth: 1, alignItems: "center" }, renderTitle: { color: MEDIAHUB.text, fontSize: 17, fontWeight: "800" }, renderCopy: { color: "#D6B98D", fontSize: 13, lineHeight: 20 }, subtitlePreview: { minHeight: 120, borderRadius: 14, backgroundColor: "#111820", justifyContent: "center", alignItems: "center", padding: 16 }, previewSubtitle: { color: "#FFFFFF", textAlign: "center", textShadowColor: "#000000", textShadowRadius: 3, fontWeight: "700" }, controlLabel: { color: "#D6B98D", fontSize: 12, fontWeight: "700", marginTop: 4 }, choiceRow: { flexDirection: "row", flexWrap: "wrap", gap: 7 }, choice: { borderRadius: 10, paddingVertical: 9, paddingHorizontal: 10, backgroundColor: MEDIAHUB.surfaceAlt, borderColor: MEDIAHUB.border, borderWidth: 1 }, sizeChoice: { minWidth: 48, borderRadius: 10, paddingVertical: 9, paddingHorizontal: 12, alignItems: "center", backgroundColor: MEDIAHUB.surfaceAlt, borderColor: MEDIAHUB.border, borderWidth: 1 }, choiceSelected: { backgroundColor: MEDIAHUB.cyanSoft, borderColor: MEDIAHUB.cyan }, choiceText: { color: MEDIAHUB.text, fontSize: 11, fontWeight: "700" }, progressCard: { marginHorizontal: 20, marginTop: 14, padding: 14, borderRadius: 16, backgroundColor: MEDIAHUB.surface, borderColor: MEDIAHUB.border, borderWidth: 1, gap: 8 }, progressLabel: { color: MEDIAHUB.text, fontSize: 12, fontWeight: "700" }, progressPercent: { color: MEDIAHUB.cyan, fontSize: 13, fontWeight: "800" }, progressTrack: { height: 8, borderRadius: 8, overflow: "hidden", backgroundColor: MEDIAHUB.surfaceAlt }, progressFill: { height: 8, borderRadius: 8, backgroundColor: MEDIAHUB.cyan }, notice: { marginHorizontal: 20, marginTop: 12, color: MEDIAHUB.cyan, fontSize: 12, lineHeight: 18 }, pressed: { opacity: 0.78 },
+});
