@@ -90,14 +90,46 @@ export async function generateVoiceover(text: string, style = "natural movie dia
 }
 
 export async function renderDubbedVideo(asset: { uri: string; fileName?: string | null; mimeType?: string | null }, segments: Array<DialogueTranslation & { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null }>, subtitleOptions: SubtitleRenderOptions) {
-  const form = new FormData();
-  if (Platform.OS === "web") { const blob = await fetch(asset.uri).then((response) => response.blob()); form.append("file", blob, asset.fileName ?? "movie.mp4"); }
-  else form.append("file", { uri: asset.uri, name: asset.fileName ?? "movie.mp4", type: asset.mimeType ?? "video/mp4" } as unknown as Blob);
-  form.append("segments", JSON.stringify(segments));
-  form.append("subtitleOptions", JSON.stringify(subtitleOptions));
-  const response = await fetch(`${getApiBaseUrl()}/api/media/render-dubbed`, { method: "POST", headers: apiHeaders(), body: form, credentials: "include" });
-  const payload = (await response.json().catch(() => ({}))) as { videoUrl?: string; duration?: number; subtitleCount?: number; error?: string };
-  if (!response.ok) throw new Error(payload.error ?? `Final video rendering failed (${response.status})`);
+  const apiBase = getApiBaseUrl();
+  const mimeType = asset.mimeType?.startsWith("video/") ? asset.mimeType : "video/mp4";
+  const uriName = asset.uri.split(/[?#]/)[0].split("/").pop() || "";
+  const rawName = asset.fileName || uriName || "movie.mp4";
+  const fileName = /\.[a-z0-9]{2,5}$/i.test(rawName) ? rawName : `${rawName}.mp4`;
+  let raw: string;
+  let status: number;
+  if (Platform.OS === "web") {
+    const form = new FormData();
+    const blob = await fetch(asset.uri).then((response) => response.blob());
+    form.append("file", blob, fileName);
+    form.append("segments", JSON.stringify(segments));
+    form.append("subtitleOptions", JSON.stringify(subtitleOptions));
+    const response = await fetch(`${apiBase}/api/media/render-dubbed`, { method: "POST", headers: apiHeaders(), body: form, credentials: "include" });
+    raw = await response.text();
+    status = response.status;
+  } else {
+    let uploadUri = asset.uri;
+    let copiedUri: string | null = null;
+    try {
+      if (FileSystem.cacheDirectory) {
+        copiedUri = `${FileSystem.cacheDirectory}mediahubmm-render-${Date.now()}-${fileName}`;
+        await FileSystem.copyAsync({ from: asset.uri, to: copiedUri });
+        uploadUri = copiedUri;
+      }
+      const result = await FileSystem.uploadAsync(`${apiBase}/api/media/render-dubbed`, uploadUri, {
+        uploadType: FileSystem.FileSystemUploadType.MULTIPART,
+        fieldName: "file",
+        mimeType,
+        parameters: { segments: JSON.stringify(segments), subtitleOptions: JSON.stringify(subtitleOptions) },
+        headers: apiHeaders(),
+      });
+      raw = result.body;
+      status = result.status;
+    } finally {
+      if (copiedUri) await FileSystem.deleteAsync(copiedUri, { idempotent: true }).catch(() => undefined);
+    }
+  }
+  const payload = (() => { try { return JSON.parse(raw) as { videoUrl?: string; duration?: number; subtitleCount?: number; error?: string }; } catch { return {}; } })();
+  if (status < 200 || status >= 300) throw new Error(payload.error ?? `Final video rendering failed (${status})`);
   if (!payload.videoUrl) throw new Error("Final video URL မရပါ။");
   return payload;
 }
