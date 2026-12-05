@@ -79,7 +79,7 @@ export default function DialogueDubbingScreen() {
     // the very slow one-line-at-a-time behavior.
     for (let index = 0; index < pending.length; index += 2) {
       const batch = pending.slice(index, index + 2);
-      await Promise.all(batch.map(async (line) => {
+      await Promise.allSettled(batch.map(async (line) => {
         try {
           const result = await generateVoiceover(line.myanmar, "natural movie dialogue, emotionally appropriate and clear", voice.voice, voice.provider);
           generated = generated.map((item) => item.id === line.id ? { ...item, audioUrl: result.audioUrl, audioDataUrl: result.audioDataUrl, storageKey: result.storageKey, state: "voiced" } : item);
@@ -123,7 +123,12 @@ export default function DialogueDubbingScreen() {
       let renderLines = lines;
       if (lines.some((line) => !line.audioUrl && !line.audioDataUrl && !line.storageKey && line.myanmar?.trim() && !line.myanmar.includes("စောင့်နေ"))) {
         setBusy("voice"); setNotice("မပြည့်သေးတဲ့ dialogue voice ကို အရင် generate လုပ်နေပါတယ်...");
-        renderLines = await generateMissingVoiceTracks(lines);
+        try {
+          renderLines = await generateMissingVoiceTracks(lines);
+        } catch {
+          renderLines = lines.map((line) => ({ ...line, state: line.audioUrl || line.audioDataUrl || line.storageKey ? line.state : "skipped" as const }));
+          setNotice("မရတဲ့ voice lines တွေကို ကျော်ပြီး original movie audio နဲ့ render ဆက်လုပ်နေပါတယ်...");
+        }
       }
       const ready = renderLines.filter((line) => line.audioUrl || line.audioDataUrl || line.storageKey);
       setBusy("render"); setNotice(`${ready.length} voice lines နဲ့ final MP4 render လုပ်နေပါတယ်။ မပြီးသေးတဲ့ lines ကို ကျော်ထားပါတယ်...`);
