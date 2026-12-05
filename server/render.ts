@@ -13,7 +13,6 @@ function srtStamp(seconds: number) { const safe = Math.max(0, seconds); const ho
 function dataUrlToBuffer(value: string) { const match = value.match(/^data:[^;]+;base64,(.+)$/s); if (!match) throw new Error("INVALID_AUDIO_DATA_URL"); return Buffer.from(match[1], "base64"); }
 async function fetchAudio(segment: RenderSegment) { if (segment.audioDataUrl) return dataUrlToBuffer(segment.audioDataUrl); let url = segment.audioUrl; if (!url && segment.storageKey) url = await storageGetSignedUrl(segment.storageKey); if (!url) throw new Error(`MISSING_AUDIO_FOR_SEGMENT_${segment.id}`); const response = await fetch(url); if (!response.ok) throw new Error(`AUDIO_DOWNLOAD_FAILED_${segment.id}_${response.status}`); return Buffer.from(await response.arrayBuffer()); }
 export async function renderDubbedVideo(source: Buffer, sourceName: string, segments: RenderSegment[], options: SubtitleRenderOptions) {
-  if (!segments.length) throw new Error("NO_DUBBED_SEGMENTS");
   const working = await mkdtemp(join(tmpdir(), "mediahubmm-dub-"));
   try {
     const sourcePath = join(working, `source${extname(sourceName) || ".mp4"}`); const assPath = join(working, "myanmar.ass"); const outputPath = join(working, "mediahubmm-myanmar-dub.mp4");
@@ -27,7 +26,7 @@ export async function renderDubbedVideo(source: Buffer, sourceName: string, segm
     const trackPaths: string[] = [];
     for (const segment of sorted) { const inputPath = join(working, `input-${segment.id}.audio`); const trackPath = join(working, `track-${segment.id}.wav`); await writeFile(inputPath, await fetchAudio(segment)); const delay = Math.max(0, Math.round((segment.start ?? 0) * 1000)); await execFileAsync("ffmpeg", ["-y", "-i", inputPath, "-af", `aresample=48000,adelay=${delay}|${delay},apad`, "-t", String(duration), "-ac", "2", "-ar", "48000", trackPath]); trackPaths.push(trackPath); }
     const args: string[] = ["-y", "-i", sourcePath]; for (const track of trackPaths) args.push("-i", track);
-    const audioLabels: string[] = []; const filters: string[] = []; if (hasSourceAudio) { filters.push("[0:a]volume=0.20[original]"); audioLabels.push("[original]"); } trackPaths.forEach((_track, index) => audioLabels.push(`[${index + 1}:a]`)); filters.push(`${audioLabels.join("")}amix=inputs=${audioLabels.length}:duration=longest:dropout_transition=0,aresample=48000,atrim=duration=${duration}[dubbed]`);
+    const audioLabels: string[] = []; const filters: string[] = []; if (hasSourceAudio) { filters.push("[0:a]volume=0.20[original]"); audioLabels.push("[original]"); } trackPaths.forEach((_track, index) => audioLabels.push(`[${index + 1}:a]`)); if (audioLabels.length) filters.push(`${audioLabels.join("")}amix=inputs=${audioLabels.length}:duration=longest:dropout_transition=0,aresample=48000,atrim=duration=${duration}[dubbed]`); else filters.push(`anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${duration}[dubbed]`);
     const subtitlePath = assPath.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
     const subtitleFilter = `subtitles='${subtitlePath}'`;
     const blurHeight = Math.max(8, Math.min(55, Number(options.blurHeight) || 28));

@@ -51,7 +51,7 @@ async function startServer() {
     if (!req.file.mimetype.startsWith("video/")) return res.status(400).json({ error: "A video file is required." });
     let segments: unknown;
     try { segments = JSON.parse(typeof req.body?.segments === "string" ? req.body.segments : "[]"); } catch { return res.status(400).json({ error: "The dubbed dialogue list is not valid JSON." }); }
-    if (!Array.isArray(segments) || !segments.length || segments.length > 80) return res.status(400).json({ error: "Provide between 1 and 80 dubbed dialogue segments." });
+    if (!Array.isArray(segments) || segments.length > 80) return res.status(400).json({ error: "Provide no more than 80 dubbed dialogue segments." });
     if (segments.some((item: unknown) => !item || typeof item !== "object" || typeof (item as { id?: unknown }).id !== "number" || typeof (item as { myanmar?: unknown }).myanmar !== "string" || typeof (item as { start?: unknown }).start !== "number")) return res.status(400).json({ error: "Each dubbed segment needs id, start, and myanmar text." });
     let subtitleOptions: SubtitleRenderOptions = { fontFamily: "Noto Sans Myanmar", fontSize: 18, positionY: 86, blurOriginalSubtitles: false, blurTop: 72, blurHeight: 28, blurStrength: 14 };
     try {
