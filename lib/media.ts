@@ -5,7 +5,7 @@ import { getApiBaseUrl } from "@/constants/oauth";
 export type TranscriptSegment = { id?: number; start?: number; end?: number; text: string };
 export type TranscriptResult = { text: string; language: string; duration: number | null; segments: TranscriptSegment[]; words: unknown[] };
 export type DialogueTranslation = { id: number; start?: number; end?: number; original: string; myanmar: string };
-export type SubtitleRenderOptions = { fontFamily: "Noto Sans Myanmar" | "DejaVu Sans" | "Liberation Sans"; fontSize: number; positionY: number; blurOriginalSubtitles: boolean; blurTop: number; blurHeight: number; blurStrength: number };
+export type SubtitleRenderOptions = { fontFamily: "Noto Sans Myanmar" | "DejaVu Sans" | "Liberation Sans"; fontSize: number; positionY: number; blurOriginalSubtitles: boolean; blurTop: number; blurHeight: number; blurStrength: number; preserveOriginalAudio: boolean; flipHorizontal: boolean; previewHeight: number };
 
 function apiHeaders(contentType?: string): Record<string, string> {
   const headers: Record<string, string> = contentType ? { "Content-Type": contentType } : {};
