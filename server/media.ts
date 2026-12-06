@@ -85,13 +85,15 @@ function findAudioData(value: unknown): string | null {
   return null;
 }
 
-async function storeWav(filePath: string, provider: SpeechProvider) {
-  const audio = await fs.readFile(filePath);
+async function storeMp3File(filePath: string, provider: SpeechProvider) {
+  const mp3Path = path.join(path.dirname(filePath), `${path.basename(filePath, path.extname(filePath))}.mp3`);
+  await execFileAsync("ffmpeg", ["-y", "-i", filePath, "-vn", "-codec:a", "libmp3lame", "-q:a", "3", mp3Path], { timeout: 120_000, maxBuffer: 2 * 1024 * 1024 });
+  const audio = await fs.readFile(mp3Path);
   try {
-    const stored = await storagePut(`private/voiceovers/${provider}/${crypto.randomUUID()}.wav`, audio, "audio/wav");
-    return { audioUrl: await storageGetSignedUrl(stored.key), mimeType: "audio/wav", storageKey: stored.key, provider };
+    const stored = await storagePut(`private/voiceovers/${provider}/${crypto.randomUUID()}.mp3`, audio, "audio/mpeg");
+    return { audioUrl: await storageGetSignedUrl(stored.key), mimeType: "audio/mpeg", storageKey: stored.key, provider };
   } catch {
-    return { audioDataUrl: `data:audio/wav;base64,${audio.toString("base64")}`, mimeType: "audio/wav", storageKey: null, provider };
+    return { audioDataUrl: `data:audio/mpeg;base64,${audio.toString("base64")}`, mimeType: "audio/mpeg", storageKey: null, provider };
   }
 }
 
@@ -141,17 +143,23 @@ export async function synthesizeMyanmarSpeech(text: string, style: string, voice
   if (provider === "gemini") {
     const result = await synthesizeWithGemini(text, style, voice);
     try {
-      const stored = await storagePut(`private/voiceovers/gemini/${crypto.randomUUID()}.wav`, Buffer.from(result.audioBase64, "base64"), "audio/wav");
-      return { audioUrl: await storageGetSignedUrl(stored.key), mimeType: "audio/wav", storageKey: stored.key, provider: result.provider };
+      const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "mediahubmm-gemini-"));
+      try {
+        const inputPath = path.join(workDir, "gemini-audio.bin");
+        await fs.writeFile(inputPath, Buffer.from(result.audioBase64, "base64"));
+        return await storeMp3File(inputPath, result.provider);
+      } finally {
+        await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     } catch {
-      return { audioDataUrl: `data:audio/wav;base64,${result.audioBase64}`, mimeType: "audio/wav", storageKey: null, provider: result.provider };
+      return { audioDataUrl: `data:audio/mpeg;base64,${result.audioBase64}`, mimeType: "audio/mpeg", storageKey: null, provider: result.provider };
     }
   }
 
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "mediahubmm-tts-"));
   try {
     const wav = provider === "offline" ? await synthesizeOffline(text, voice, workDir) : await synthesizeWithEdge(text, voice || "my-MM-NilarNeural", workDir);
-    return await storeWav(wav, provider);
+    return await storeMp3File(wav, provider);
   } catch (error) {
     if (provider === "edge") throw new Error(`EDGE_TTS_FAILED: ${error instanceof Error ? error.message : "အင်တာနက်မရနိုင်ပါ။"}`);
     throw error;

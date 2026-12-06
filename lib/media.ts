@@ -89,6 +89,26 @@ export async function generateVoiceover(text: string, style = "natural movie dia
   return payload;
 }
 
+export async function saveVoiceoverMp3(audio: { audioUrl?: string; audioDataUrl?: string }, fileName: string) {
+  const safeName = fileName.replace(/[^a-z0-9._-]+/gi, "-").replace(/\.mp3$/i, "") + ".mp3";
+  if (Platform.OS === "web") {
+    if (!audio.audioUrl) throw new Error("ဒီ MP3 ကို Web Preview မှာ download URL မရှိသေးပါ။");
+    return audio.audioUrl;
+  }
+  const directory = FileSystem.documentDirectory ?? FileSystem.cacheDirectory;
+  if (!directory) throw new Error("MP3 သိမ်းရန် device storage path မရပါ။");
+  const target = `${directory}${safeName}`;
+  if (audio.audioDataUrl) {
+    const base64 = audio.audioDataUrl.replace(/^data:[^;]+;base64,/, "");
+    await FileSystem.writeAsStringAsync(target, base64, { encoding: FileSystem.EncodingType.Base64 });
+  } else if (audio.audioUrl) {
+    await FileSystem.downloadAsync(audio.audioUrl, target);
+  } else {
+    throw new Error("သိမ်းရန် TTS audio ဖိုင်မရှိပါ။");
+  }
+  return target;
+}
+
 export async function renderDubbedVideo(asset: { uri: string; fileName?: string | null; mimeType?: string | null }, segments: Array<DialogueTranslation & { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null }>, subtitleOptions: SubtitleRenderOptions) {
   const apiBase = getApiBaseUrl();
   const mimeType = asset.mimeType?.startsWith("video/") ? asset.mimeType : "video/mp4";
