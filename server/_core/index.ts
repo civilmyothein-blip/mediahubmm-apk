@@ -11,7 +11,7 @@ import { createContext } from "./context";
 import { createCorsMiddleware } from "./cors";
 import { clearLegacySessionCookie } from "./cookies";
 import { transcribeMedia, synthesizeMyanmarSpeech, translateDialogueSegments, type SpeechProvider } from "../media";
-import { renderDubbedVideo, type SubtitleRenderOptions } from "../render";
+import { combineVoiceoverMp3, renderDubbedVideo, type SubtitleRenderOptions } from "../render";
 
 async function startServer() {
   const app = express();
@@ -44,6 +44,14 @@ async function startServer() {
     const defaultVoice = provider === "edge" ? "my-MM-NilarNeural" : provider === "offline" ? "my" : "Kore";
     try { return res.json(await synthesizeMyanmarSpeech(text, typeof req.body?.style === "string" ? req.body.style : "natural movie dialogue", typeof req.body?.voice === "string" ? req.body.voice : defaultVoice, provider)); }
     catch (error) { const message = error instanceof Error ? error.message : "Voice-over generation failed."; return res.status(message.includes("NOT_CONFIGURED") ? 503 : 502).json({ error: message }); }
+  });
+
+  app.post("/api/media/combine-voiceover", async (req, res) => {
+    const segments = Array.isArray(req.body?.segments) ? req.body.segments : [];
+    if (!segments.length || segments.length > 80) return res.status(400).json({ error: "Provide between 1 and 80 voice segments." });
+    if (segments.some((item: unknown) => !item || typeof item !== "object" || typeof (item as { id?: unknown }).id !== "number" || typeof (item as { start?: unknown }).start !== "number")) return res.status(400).json({ error: "Each voice segment needs id and start." });
+    try { return res.json(await combineVoiceoverMp3(segments, Number(req.body?.duration) || undefined)); }
+    catch (error) { const message = error instanceof Error ? error.message : "TTS MP3 combination failed."; return res.status(message === "NO_TTS_AUDIO_AVAILABLE" ? 422 : 502).json({ error: message }); }
   });
 
   app.post("/api/media/render-dubbed", upload.single("file"), async (req, res) => {

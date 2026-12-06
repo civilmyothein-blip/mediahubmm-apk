@@ -14,6 +14,40 @@ type Probe = { streams?: Array<{ codec_type?: string; width?: number; height?: n
 
 function dataUrlToBuffer(value: string) { const match = value.match(/^data:[^;]+;base64,(.+)$/s); if (!match) throw new Error("INVALID_AUDIO_DATA_URL"); return Buffer.from(match[1], "base64"); }
 async function fetchAudio(segment: RenderSegment) { if (segment.audioDataUrl) return dataUrlToBuffer(segment.audioDataUrl); let url = segment.audioUrl; if (!url && segment.storageKey) url = await storageGetSignedUrl(segment.storageKey); if (!url) throw new Error(`MISSING_AUDIO_FOR_SEGMENT_${segment.id}`); const response = await fetch(url); if (!response.ok) throw new Error(`AUDIO_DOWNLOAD_FAILED_${segment.id}_${response.status}`); return Buffer.from(await response.arrayBuffer()); }
+
+export async function combineVoiceoverMp3(segments: RenderSegment[], requestedDuration?: number) {
+  const working = await mkdtemp(join(tmpdir(), "mediahubmm-tts-mix-"));
+  try {
+    const duration = Math.max(requestedDuration ?? 0, ...segments.map((item) => (item.end ?? (item.start ?? 0) + 1)), 1);
+    const inputs: string[] = [];
+    const filters: string[] = [];
+    const successful: RenderSegment[] = [];
+    for (const segment of segments) {
+      try {
+        const inputPath = join(working, `input-${segment.id}.audio`);
+        const trackPath = join(working, `track-${segment.id}.wav`);
+        await writeFile(inputPath, await fetchAudio(segment));
+        const delay = Math.max(0, Math.round((segment.start ?? 0) * 1000));
+        await execFileAsync("ffmpeg", ["-y", "-i", inputPath, "-af", `aresample=48000,adelay=${delay}|${delay}`, "-ac", "2", "-ar", "48000", trackPath], { maxBuffer: 2 * 1024 * 1024 });
+        inputs.push(trackPath); successful.push(segment);
+      } catch (error) { console.warn(`[render] skipping unavailable voice segment ${segment.id}:`, error instanceof Error ? error.message : error); }
+    }
+    if (!inputs.length) throw new Error("NO_TTS_AUDIO_AVAILABLE");
+    const outputPath = join(working, "mediahubmm-all-tts.mp3");
+    const args: string[] = ["-y"];
+    inputs.forEach((input) => args.push("-i", input));
+    const labels = inputs.map((_input, index) => `[${index}:a]`).join("");
+    args.push("-filter_complex", `${labels}amix=inputs=${inputs.length}:duration=longest:dropout_transition=0,aresample=48000,apad,atrim=duration=${duration}[mixed]`, "-map", "[mixed]", "-codec:a", "libmp3lame", "-q:a", "3", outputPath);
+    await execFileAsync("ffmpeg", args, { maxBuffer: 10 * 1024 * 1024 });
+    const audio = await readFile(outputPath);
+    try {
+      const stored = await storagePut(`private/voiceovers/combined/${crypto.randomUUID()}.mp3`, audio, "audio/mpeg");
+      return { audioUrl: await storageGetSignedUrl(stored.key), audioMimeType: "audio/mpeg", storageKey: stored.key, duration, subtitleCount: successful.length };
+    } catch {
+      return { audioDataUrl: `data:audio/mpeg;base64,${audio.toString("base64")}`, audioMimeType: "audio/mpeg", storageKey: null, duration, subtitleCount: successful.length };
+    }
+  } finally { await rm(working, { recursive: true, force: true }).catch(() => undefined); }
+}
 function assTime(seconds: number) { const safe = Math.max(0, seconds); const h = Math.floor(safe / 3600); const m = Math.floor((safe % 3600) / 60); const s = Math.floor(safe % 60); const cs = Math.floor((safe - Math.floor(safe)) * 100); return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs).padStart(2, "0")}`; }
 
 async function renderChunk(sourcePath: string, chunkPath: string, assPath: string, trackPaths: string[], chunkStart: number, chunkDuration: number, videoFilter: string, hasSourceAudio: boolean) {

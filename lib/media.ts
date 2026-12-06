@@ -109,6 +109,13 @@ export async function saveVoiceoverMp3(audio: { audioUrl?: string; audioDataUrl?
   return target;
 }
 
+export async function combineVoiceoverMp3(segments: Array<DialogueTranslation & { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null }>, duration?: number) {
+  const response = await fetch(`${getApiBaseUrl()}/api/media/combine-voiceover`, { method: "POST", headers: apiHeaders("application/json"), credentials: "include", body: JSON.stringify({ segments, duration }) });
+  const payload = (await response.json().catch(() => ({}))) as { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null; audioMimeType?: string; duration?: number; subtitleCount?: number; error?: string };
+  if (!response.ok) throw new Error(payload.error ?? `TTS MP3 combination failed (${response.status})`);
+  return payload;
+}
+
 export async function renderDubbedVideo(asset: { uri: string; fileName?: string | null; mimeType?: string | null }, segments: Array<DialogueTranslation & { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null }>, subtitleOptions: SubtitleRenderOptions) {
   const apiBase = getApiBaseUrl();
   const mimeType = asset.mimeType?.startsWith("video/") ? asset.mimeType : "video/mp4";
