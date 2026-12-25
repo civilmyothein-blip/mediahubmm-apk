@@ -1,0 +1,28 @@
+name: Build Android APK
+on: {workflow_dispatch: {}, push: {branches: [main], paths: ['.github/workflows/build-apk.yml']}}
+permissions: {contents: write}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: android-actions/setup-android@v3
+      - run: corepack enable && corepack prepare pnpm@9.12.0 --activate
+      - run: pnpm install --no-frozen-lockfile
+      - run: npx expo prebuild --platform android --no-install
+      - run: cd android && ./gradlew assembleRelease --no-daemon
+      - run: |
+          mkdir -p dist-apk
+          cp android/app/build/outputs/apk/release/*.apk dist-apk/MediaHubMM.apk || cp android/app/build/outputs/apk/debug/*.apk dist-apk/MediaHubMM.apk
+          ls -lh dist-apk
+      - uses: actions/upload-artifact@v4
+        with: {name: MediaHubMM-APK, path: dist-apk/*.apk}
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-apk
+          name: MediaHubMM Android APK
+          files: dist-apk/*.apk
