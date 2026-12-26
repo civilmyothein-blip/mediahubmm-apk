@@ -110,10 +110,26 @@ export async function saveVoiceoverMp3(audio: { audioUrl?: string; audioDataUrl?
 }
 
 export async function combineVoiceoverMp3(segments: Array<DialogueTranslation & { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null }>, duration?: number) {
-  const response = await fetch(`${getApiBaseUrl()}/api/media/combine-voiceover`, { method: "POST", headers: apiHeaders("application/json"), credentials: "include", body: JSON.stringify({ segments, duration }) });
-  const payload = (await response.json().catch(() => ({}))) as { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null; audioMimeType?: string; duration?: number; subtitleCount?: number; error?: string };
-  if (!response.ok) throw new Error(payload.error ?? `TTS MP3 combination failed (${response.status})`);
-  return payload;
+  // On-device combine (no server): concatenate MP3 frames in segment order.
+  const ready = segments.filter((x) => x.audioDataUrl || x.audioUrl);
+  if (!ready.length) throw new Error("NO_TTS_AUDIO_AVAILABLE");
+  const parts: string[] = [];
+  for (const seg of ready) {
+    if (seg.audioDataUrl) parts.push(seg.audioDataUrl.replace(/^data:[^;]+;base64,/, ""));
+    else if (seg.audioUrl) {
+      const buf = await fetch(seg.audioUrl).then((r) => r.arrayBuffer());
+      let bin = ""; const bytes = new Uint8Array(buf);
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      parts.push(btoa(bin));
+    }
+  }
+  // Decode each base64 part to bytes, concat, re-encode
+  const chunks = parts.map((b64) => { const bin = atob(b64); const arr = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i); return arr; });
+  const total = chunks.reduce((a, c) => a + c.length, 0);
+  const merged = new Uint8Array(total); let off = 0;
+  for (const c of chunks) { merged.set(c, off); off += c.length; }
+  let bin = ""; for (let i = 0; i < merged.length; i += 8192) bin += String.fromCharCode(...merged.subarray(i, i + 8192));
+  return { audioDataUrl: `data:audio/mpeg;base64,${btoa(bin)}`, duration: duration ?? Math.max(...ready.map((x) => x.end ?? 0), 1), subtitleCount: ready.length };
 }
 
 export async function renderDubbedVideo(asset: { uri: string; fileName?: string | null; mimeType?: string | null }, segments: Array<DialogueTranslation & { audioUrl?: string; audioDataUrl?: string; storageKey?: string | null }>, subtitleOptions: SubtitleRenderOptions) {
