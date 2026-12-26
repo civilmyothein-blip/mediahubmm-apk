@@ -1,5 +1,5 @@
 name: Build Android APK
-on: {workflow_dispatch: {}, push: {branches: [master], paths: ['.github/workflows/build-apk.yml','lib/**','app/**']}}
+on: {workflow_dispatch: {}, push: {branches: [master], paths: ['.github/workflows/build-apk.yml','lib/**','app/**','package.json','app.config.ts','plugins/**']}}
 permissions: {contents: write}
 jobs:
   build:
@@ -22,6 +22,6 @@ jobs:
         with: {name: MediaHubMM-APK, path: dist-apk/*.apk}
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1-apk
+          tag_name: v1.1.0-apk
           name: MediaHubMM Android APK
           files: dist-apk/*.apk
